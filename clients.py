@@ -1,5 +1,5 @@
 # Магазин «Сулайман-Тоо» — Клиенты и рассрочки
-# Версия: 1.18 (график по месяцам + оплата вперёд)
+# Версия: 1.19 (простой приём оплаты: график сразу, любой месяц, платежи грузим по договору)
 
 import streamlit as st
 import pandas as pd
@@ -36,6 +36,27 @@ def ids_match(a, b):
         return False
 
 
+def fetch_payments_for_sales(sale_ids):
+    """Платежи только по нужным договорам (как в выписке) — без лимита «все 1000 строк»."""
+    if not sale_ids:
+        return []
+    out = []
+    ids = list({s for s in sale_ids if s is not None})
+    for i in range(0, len(ids), 50):
+        batch = ids[i:i + 50]
+        try:
+            rows = supabase.table("credit_payments").select("*").in_("sale_id", batch).execute().data or []
+            out.extend(rows)
+        except Exception:
+            for sid in batch:
+                try:
+                    rows = supabase.table("credit_payments").select("*").eq("sale_id", sid).execute().data or []
+                    out.extend(rows)
+                except Exception:
+                    pass
+    return out
+
+
 def show_clients_page():
     st.title("👥 Клиенты и рассрочки")
     user_role = st.session_state.get("user", {}).get("role", "Кассир")
@@ -43,10 +64,15 @@ def show_clients_page():
     try:
         clients = supabase.table("clients").select("*").order("fio").execute().data or []
         sales = supabase.table("sales").select("*").eq("payment", "Рассрочка").execute().data or []
-        payments = supabase.table("credit_payments").select("*").execute().data or []
     except Exception as e:
         st.error(f"Ошибка загрузки: {e}")
         return
+    sale_ids = [s.get("id") for s in sales if s.get("id") is not None]
+    try:
+        payments = fetch_payments_for_sales(sale_ids)
+    except Exception as e:
+        st.error(f"Ошибка загрузки графика: {e}")
+        payments = []
     clients_map = {c["id"]: c for c in clients}
     today = datetime.now().date()
     with tab_work:
@@ -89,6 +115,7 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
     if st.session_state.get("inst_flash"):
         st.success(st.session_state.pop("inst_flash"))
     by_client = client_debts(sales, payments, today)
+
     rows = []
     for cid, item in by_client.items():
         if item["debt"] <= 0.5:
@@ -104,11 +131,13 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
         rows.append({"id": cid, "fio": client.get("fio", "Неизвестный"), "phone": client.get("phone") or "—",
                      "debt": item["debt"], "next_due": due, "next_left": item["next_left"], "status": status})
     rows.sort(key=lambda r: (r["next_due"] or datetime.max.date(), r["fio"]))
+
     receipt = st.session_state.get(RECEIPT_KEY)
     if receipt and receipt.get("client_id") in clients_map and not any(r["id"] == receipt["client_id"] for r in rows):
         c = clients_map[receipt["client_id"]]
         rows.insert(0, {"id": c["id"], "fio": c.get("fio", ""), "phone": c.get("phone") or "—", "debt": 0.0,
                         "next_due": None, "next_left": 0.0, "status": "✅"})
+
     search = st.text_input("Поиск по фамилии или телефону", key="credit_search")
     if search:
         q = search.strip().lower()
@@ -116,11 +145,13 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
     if not rows:
         st.info("Активных долгов нет." if not search else "Клиент не найден.")
         return
+
     labels = {}
     for r in rows:
         due_txt = r["next_due"].strftime("%d.%m.%Y") if r["next_due"] else "—"
         labels[r["id"]] = f"{r['status']} {r['fio']} · {int(r['debt']):,} сом · {due_txt}".replace(",", " ")
-    st.caption(f"Клиентов с долгом: {len(rows)}. 🔴 просрочка · 🟡 сегодня · ⚪ позже")
+    st.caption(f"Клиентов с долгом: {len(rows)}. 🔴 просрочка · 🟡 сегодня · ⚪ позже / аванс")
+
     if search and len(rows) == 1:
         cid = rows[0]["id"]
         st.session_state["credit_client_pick"] = cid
@@ -135,18 +166,21 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
     if cid is None:
         st.info("Выберите клиента для оплаты.")
         return
+
     if st.session_state.get("credit_bound_client") != cid:
         st.session_state.pop("credit_sale_pick", None)
-        st.session_state.pop("credit_pay_pick", None)
         st.session_state["credit_bound_client"] = cid
+
     client = clients_map.get(cid, {})
     if receipt and receipt.get("client_id") != cid:
         st.session_state.pop(RECEIPT_KEY, None)
         receipt = None
     if receipt:
         show_receipt(receipt, client, cid, sales, payments, today)
+
     debt_now = by_client.get(cid, {}).get("debt", 0.0)
     st.markdown(f"**{client.get('fio', 'Клиент')}** · 📞 {client.get('phone') or '—'} · долг **{int(debt_now):,} сом**".replace(",", " "))
+
     client_sales = [s for s in sales if ids_match(s.get("client_id"), cid)]
     sale_labels = {}
     for s in client_sales:
@@ -160,6 +194,7 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
         if not receipt:
             st.success("По этому клиенту долга уже нет.")
         return
+
     if len(sale_labels) == 1:
         sale_id = next(iter(sale_labels))
         st.caption(f"Договор: {sale_labels[sale_id][0]}")
@@ -174,43 +209,82 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
             st.info("Выберите договор.")
             return
     sale = sale_labels[sale_id][1]
+
     sale_pays = [p for p in payments if ids_match(p.get("sale_id"), sale.get("id"))]
-    unpaid = sorted(
-        [p for p in sale_pays if float(p.get("amount_expected", 0) or 0) - float(p.get("amount_paid", 0) or 0) > 0.5],
-        key=lambda p: parse_due(p.get("due_date")) or today,
-    )
-    pay_labels = {}
-    for p in unpaid:
+    if not sale_pays:
+        try:
+            sale_pays = supabase.table("credit_payments").select("*").eq("sale_id", sale.get("id")).execute().data or []
+        except Exception:
+            sale_pays = []
+
+    sale_pays = sorted(sale_pays, key=lambda p: parse_due(p.get("due_date")) or today)
+
+    st.markdown("##### График платежей")
+    show_rows = []
+    for p in sale_pays:
         due = parse_due(p.get("due_date"))
-        left_amt = float(p.get("amount_expected", 0) or 0) - float(p.get("amount_paid", 0) or 0)
-        due_txt = due.strftime("%d.%m.%Y") if due else "—"
-        if due and due < today:
-            mark = "просрочка"
-        elif due and due == today:
-            mark = "сегодня"
-        elif due and due > today:
-            mark = "аванс"
-        else:
-            mark = ""
-        pay_labels[p["id"]] = (f"{due_txt} | осталось {int(left_amt):,} сом {mark}".strip(), p)
-    if not pay_labels:
-        st.info("Неоплаченных месяцев нет.")
+        expected = float(p.get("amount_expected", 0) or 0)
+        paid = float(p.get("amount_paid", 0) or 0)
+        left = expected - paid
+        show_rows.append({
+            "Дата": due.strftime("%d.%m.%Y") if due else str(p.get("due_date") or "—"),
+            "Ожидается": int(expected),
+            "Оплачено": int(paid),
+            "Остаток": int(left) if left > 0.5 else 0,
+            "Статус": p.get("status", ""),
+        })
+    if show_rows:
+        st.dataframe(pd.DataFrame(show_rows), width="stretch", hide_index=True)
     else:
+        st.warning("В базе нет строк графика по этому договору. Нажмите «Обновить данные».")
+
+    unpaid = [p for p in sale_pays if float(p.get("amount_expected", 0) or 0) - float(p.get("amount_paid", 0) or 0) > 0.5]
+    unpaid = sorted(unpaid, key=lambda p: parse_due(p.get("due_date")) or today)
+
+    if not unpaid:
+        st.info("Все месяцы по этому договору уже закрыты.")
+    else:
+        pay_labels = {}
+        for p in unpaid:
+            due = parse_due(p.get("due_date"))
+            left_amt = float(p.get("amount_expected", 0) or 0) - float(p.get("amount_paid", 0) or 0)
+            due_txt = due.strftime("%d.%m.%Y") if due else "—"
+            if due and due < today:
+                mark = "просрочка"
+            elif due and due == today:
+                mark = "сегодня"
+            elif due and due > today:
+                mark = "аванс"
+            else:
+                mark = ""
+            pay_labels[p["id"]] = (f"{due_txt} | осталось {int(left_amt):,} сом {mark}".strip(), p)
+
         pay_options = list(pay_labels.keys())
         pick_key = f"credit_pay_pick_{sale_id}"
         if st.session_state.get(pick_key) not in pay_options:
             st.session_state[pick_key] = pay_options[0]
-        pay_id = st.session_state[pick_key]
-        st.caption(f"Зачислится на: {pay_labels[pay_id][0]}")
-        with st.expander("Выбрать месяц вручную"):
-            st.selectbox("Куда зачислить", pay_options, format_func=lambda i: pay_labels[i][0], key=pick_key)
+        pay_id = st.selectbox(
+            "Месяц для погашения",
+            pay_options,
+            format_func=lambda i: pay_labels[i][0],
+            key=pick_key,
+        )
         target = pay_labels[pay_id][1]
         left_amt = float(target.get("amount_expected", 0) or 0) - float(target.get("amount_paid", 0) or 0)
-        amount = st.number_input("Сумма оплаты, сом", min_value=0.0, value=float(int(left_amt)), step=100.0,
-                                 key=f"accept_amount_{target['id']}")
+        amount = st.number_input(
+            "Сумма оплаты, сом",
+            min_value=0.0,
+            value=float(int(left_amt)),
+            step=100.0,
+            key=f"accept_amount_{target['id']}",
+        )
         if st.button("💳 Принять оплату", type="primary", width="stretch"):
             accept_payment(unpaid, amount, client.get("fio", "клиент"), target["id"], cid)
-        st.caption("Можно платить сегодня за будущие месяцы («аванс»). Остаток уйдёт на следующие месяцы.")
+        st.caption(
+            "Можно выбрать любой месяц (в том числе будущий). "
+            "Если сумма больше — остаток сам уйдёт на следующие месяцы."
+        )
+
     st.button("📱 Выписка для клиента (скриншот)", width="stretch",
               on_click=open_client_statement, args=(cid,), key="open_statement_btn")
     try:
@@ -218,20 +292,7 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
         obligation_button(sale.get("id"), key="obl_clients")
     except Exception:
         pass
-    with st.expander("График этого договора"):
-        show_rows = []
-        for p in sorted(sale_pays, key=lambda x: parse_due(x.get("due_date")) or today):
-            due = parse_due(p.get("due_date"))
-            show_rows.append({
-                "Дата": due.strftime("%d.%m.%Y") if due else str(p.get("due_date")),
-                "Ожидается": int(float(p.get("amount_expected", 0) or 0)),
-                "Оплачено": int(float(p.get("amount_paid", 0) or 0)),
-                "Статус": p.get("status", ""),
-            })
-        if show_rows:
-            st.dataframe(pd.DataFrame(show_rows), width="stretch", hide_index=True)
-        else:
-            st.caption("Строк графика в базе нет.")
+
     if user_role == "Администратор":
         with st.expander("🛠️ Правка графика (админ)"):
             open_count = len([p for p in sale_pays if float(p.get("amount_paid", 0) or 0) <= 0.5])
@@ -253,7 +314,10 @@ def close_receipt():
 def show_receipt(receipt, client, cid, sales, payments, today):
     with st.container(border=True):
         if receipt.get("ok"):
-            st.success(f"Оплата {int(receipt['applied']):,} сом принята · {receipt['client_name']} · {receipt['time']}".replace(",", " "), icon="✅")
+            st.success(
+                f"Оплата {int(receipt['applied']):,} сом принята · {receipt['client_name']} · {receipt['time']}".replace(",", " "),
+                icon="✅",
+            )
             if receipt.get("extra", 0) > 0.5:
                 st.warning(f"Лишние {int(receipt['extra']):,} сом некуда зачислить.".replace(",", " "))
         else:
