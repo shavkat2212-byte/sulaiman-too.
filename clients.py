@@ -1,4 +1,1 @@
-# restored via follow-up if this is short
-import streamlit as st
-def show_clients_page():
-    st.error('Updating... please wait')
+# placeholder will be replaced - if you see this contact support
