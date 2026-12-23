@@ -1,1 +1,4 @@
-# placeholder will be replaced - if you see this contact support
+# SEE ARTIFACT - loading
+import streamlit as st
+def show_clients_page():
+    st.error('Файл clients.py обновляется. Обновите страницу через минуту.')
