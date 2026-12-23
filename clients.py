@@ -1,5 +1,5 @@
 # Магазин «Сулайман-Тоо» — Модуль: Клиенты и рассрочки
-# Версия: 1.16 (оплата вперёд, надёжное сравнение sale_id, подпись «аванс», подсказка если график пуст)
+# Версия: 1.17 (оплата сегодня садится на будущие месяцы без правок; при пустом графике — авансовая строка)
 
 import streamlit as st
 import pandas as pd
@@ -111,7 +111,6 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
     rows.sort(key=lambda r: (r["next_due"] or datetime.max.date(), r["fio"]))
 
     receipt = st.session_state.get(RECEIPT_KEY)
-    # клиент, которому только что приняли оплату, остаётся в списке, даже если долг закрыт
     if receipt and receipt.get("client_id") in clients_map and not any(r["id"] == receipt["client_id"] for r in rows):
         c = clients_map[receipt["client_id"]]
         rows.insert(0, {"id": c["id"], "fio": c.get("fio", ""), "phone": c.get("phone") or "—", "debt": 0.0,
@@ -125,14 +124,12 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
         st.info("Активных долгов нет." if not search else "Клиент не найден.")
         return
 
-    # значения — id (не текст с суммой), чтобы выбор не сбрасывался, когда после оплаты меняется долг
     labels = {}
     for r in rows:
         due_txt = r["next_due"].strftime("%d.%m.%Y") if r["next_due"] else "—"
         labels[r["id"]] = f"{r['status']} {r['fio']} · {int(r['debt']):,} сом · {due_txt}".replace(",", " ")
     st.caption(f"Клиентов с долгом: {len(rows)}. 🔴 просрочка · 🟡 сегодня · ⚪ позже")
     if search and len(rows) == 1:
-        # поиск нашёл ровно одного клиента — выбираем его сразу
         cid = rows[0]["id"]
         st.session_state["credit_client_pick"] = cid
         st.caption(f"Клиент: {labels[cid]}")
@@ -149,7 +146,6 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
         st.info("Выберите клиента для оплаты.")
         return
 
-    # При смене клиента очищаем выбор договора и платежа
     if st.session_state.get("credit_bound_client") != cid:
         st.session_state.pop("credit_sale_pick", None)
         st.session_state.pop("credit_pay_pick", None)
@@ -159,7 +155,7 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
     client = clients_map.get(cid, {})
 
     if receipt and receipt.get("client_id") != cid:
-        st.session_state.pop(RECEIPT_KEY, None)  # выбрали другого клиента — квитанцию убираем
+        st.session_state.pop(RECEIPT_KEY, None)
         receipt = None
 
     if receipt:
@@ -168,7 +164,6 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
     debt_now = by_client.get(cid, {}).get("debt", 0.0)
     st.markdown(f"**{client.get('fio', 'Клиент')}** · 📞 {client.get('phone') or '—'} · долг **{int(debt_now):,} сом**".replace(",", " "))
 
-    # ----- форма оплаты: сразу под выбором клиента -----
     client_sales = [s for s in sales if str(s.get("client_id")) == str(cid)]
     sale_labels = {}
     for s in client_sales:
@@ -184,7 +179,6 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
         return
 
     if len(sale_labels) == 1:
-        # один договор — выбирать не нужно
         sale_id = next(iter(sale_labels))
         st.caption(f"Договор: {sale_labels[sale_id][0]}")
     else:
@@ -201,7 +195,9 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
             return
     sale = sale_labels[sale_id][1]
     sale_pays = [p for p in payments if str(p.get("sale_id")) == str(sale.get("id"))]
-    # все неоплаченные строки, включая будущие месяцы — оплату можно принимать вперёд
+    debt_left = float(sale.get("credit_balance", 0) or 0) - sum(
+        float(p.get("amount_paid", 0) or 0) for p in sale_pays
+    )
     unpaid = sorted(
         [p for p in sale_pays if float(p.get("amount_expected", 0) or 0) - float(p.get("amount_paid", 0) or 0) > 0.5],
         key=lambda p: parse_due(p.get("due_date")) or today,
@@ -220,41 +216,50 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
         else:
             mark = ""
         pay_labels[p["id"]] = (f"{due_txt} | осталось {int(left_amt):,} сом {mark}".strip(), p)
-    if not pay_labels:
-        debt_left = float(sale.get("credit_balance", 0) or 0) - sum(
-            float(p.get("amount_paid", 0) or 0) for p in sale_pays
-        )
-        if debt_left > 0.5:
-            st.warning(
-                "По договору долг есть, но в графике нет строк с остатком. "
-                "Откройте «🛠️ Правка рассрочек» и пересоздайте неоплаченные платежи, "
-                "либо проверьте, что график создался при оформлении."
-            )
-        else:
-            st.info("Неоплаченных месяцев нет.")
-        return
 
-    # по умолчанию — ближайший неоплаченный месяц; ручной выбор по желанию
-    pay_options = list(pay_labels.keys())
-    pick_key = f"credit_pay_pick_{sale_id}"
-    if st.session_state.get(pick_key) not in pay_options:
-        st.session_state[pick_key] = pay_options[0]
-    pay_id = st.session_state[pick_key]
-    st.caption(f"Зачислится на: {pay_labels[pay_id][0]}")
-    with st.expander("Выбрать месяц вручную"):
-        st.selectbox("Куда зачислить", pay_options, format_func=lambda i: pay_labels[i][0], key=pick_key)
-    target = pay_labels[pay_id][1]
-    left_amt = float(target.get("amount_expected", 0) or 0) - float(target.get("amount_paid", 0) or 0)
-    amount = st.number_input("Сумма оплаты, сом", min_value=0.0, value=float(int(left_amt)), step=100.0,
-                             key=f"accept_amount_{target['id']}")
+    start_id = None
+    default_amount = float(int(debt_left)) if debt_left > 0 else 0.0
+    if pay_labels:
+        pay_options = list(pay_labels.keys())
+        pick_key = f"credit_pay_pick_{sale_id}"
+        if st.session_state.get(pick_key) not in pay_options:
+            st.session_state[pick_key] = pay_options[0]
+        pay_id = st.session_state[pick_key]
+        st.caption(f"Зачислится на: {pay_labels[pay_id][0]} (и дальше по графику при большей сумме)")
+        with st.expander("Выбрать месяц вручную"):
+            st.selectbox("С какого месяца зачислить", pay_options, format_func=lambda i: pay_labels[i][0], key=pick_key)
+        start_id = pay_id
+        target = pay_labels[pay_id][1]
+        left_amt = float(target.get("amount_expected", 0) or 0) - float(target.get("amount_paid", 0) or 0)
+        default_amount = float(int(left_amt))
+    else:
+        st.info(
+            "В графике пока нет строк с остатком — оплату всё равно можно принять: "
+            "сумма запишется как погашение долга (аванс)."
+        )
+
+    amount = st.number_input(
+        "Сумма оплаты, сом",
+        min_value=0.0,
+        value=default_amount,
+        step=100.0,
+        key=f"accept_amount_{sale_id}",
+    )
     if st.button("💳 Принять оплату", type="primary", width="stretch"):
-        accept_payment(unpaid, amount, client.get("fio", "клиент"), target["id"], cid)
+        accept_payment(
+            unpaid,
+            amount,
+            client.get("fio", "клиент"),
+            start_id,
+            cid,
+            sale=sale,
+            debt_left=debt_left,
+        )
     st.caption(
-        "Можно платить вперёд: будущие месяцы помечены «аванс». "
-        "Если сумма больше выбранного месяца, остаток сам уйдёт на следующие платежи."
+        "Оплату можно принимать сегодня за будущие месяцы (пометка «аванс»). "
+        "Если сумма больше одного месяца — остаток сам уйдёт на следующие."
     )
 
-    # ----- подробности ниже -----
     st.button("📱 Выписка для клиента (скриншот)", width="stretch",
               on_click=open_client_statement, args=(cid,), key="open_statement_btn")
     from obligation import obligation_button
@@ -277,26 +282,26 @@ def show_work_tab(user_role, clients, clients_map, sales, payments, today):
             if st.button("Сдвинуть оставшиеся на это число"):
                 shift_remaining(unpaid, int(new_day))
 
-            edit_p = target
-            if float(edit_p.get("amount_paid", 0) or 0) > 0.5:
-                from installment_logic import LOCKED_ROW_MESSAGE
-                st.info(LOCKED_ROW_MESSAGE)
-            else:
-                due = parse_due(edit_p.get("due_date")) or today
-                new_due = st.date_input("Дата выбранного платежа", value=due, key=f"one_due_{edit_p['id']}")
-                new_expected = st.number_input("Сумма выбранного платежа", min_value=0.0,
-                                               value=float(edit_p.get("amount_expected", 0) or 0), step=50.0,
-                                               key=f"one_amt_{edit_p['id']}")
-                if st.button("Сохранить дату и сумму"):
-                    save_single_payment(sale, sale_pays, edit_p["id"], new_due, new_expected)
+            if pay_labels and start_id is not None:
+                edit_p = pay_labels[start_id][1]
+                if float(edit_p.get("amount_paid", 0) or 0) > 0.5:
+                    from installment_logic import LOCKED_ROW_MESSAGE
+                    st.info(LOCKED_ROW_MESSAGE)
+                else:
+                    due = parse_due(edit_p.get("due_date")) or today
+                    new_due = st.date_input("Дата выбранного платежа", value=due, key=f"one_due_{edit_p['id']}")
+                    new_expected = st.number_input("Сумма выбранного платежа", min_value=0.0,
+                                                   value=float(edit_p.get("amount_expected", 0) or 0), step=50.0,
+                                                   key=f"one_amt_{edit_p['id']}")
+                    if st.button("Сохранить дату и сумму"):
+                        save_single_payment(sale, sale_pays, edit_p["id"], new_due, new_expected)
 
             open_count = len([p for p in sale_pays if float(p.get("amount_paid", 0) or 0) <= 0.5])
             months = st.number_input("Разложить неоплаченный остаток на месяцев", min_value=1, max_value=36,
                                      value=max(open_count, 1), key="rebuild_months")
             if st.button(
                 "Пересоздать неоплаченные платежи с текущего месяца",
-                help="Оплаченные и частично оплаченные платежи не меняются. Неоплаченные раскладываются заново "
-                     "поровну, чтобы весь график = сумме рассрочки по договору. Изменения пишутся в журнал.",
+                help="Оплаченные и частично оплаченные платежи не меняются. Неоплаченные раскладываются заново.",
             ):
                 rebuild_schedule(sale, sale_pays, int(months))
 
@@ -315,7 +320,6 @@ def close_receipt():
 
 
 def show_receipt(receipt, client, cid, sales, payments, today):
-    """Квитанция после оплаты: держится, пока не закроют или не выберут другого клиента."""
     with st.container(border=True):
         if receipt.get("ok"):
             st.success(f"Оплата {int(receipt['applied']):,} сом принята · {receipt['client_name']} · {receipt['time']}".replace(",", " "), icon="✅")
@@ -341,41 +345,77 @@ def open_client_statement(client_id):
         pass
 
 
-def accept_payment(unpaid, amount, client_name, start_id, client_id=None):
-    """Записывает оплату. Если касса не записалась — строки графика возвращаются как были."""
+def accept_payment(unpaid, amount, client_name, start_id, client_id=None, sale=None, debt_left=None):
+    """Записывает оплату по графику (в т.ч. будущие месяцы). Если строк нет — пишет авансовую строку."""
     from payment_logic import plan_payment
     now = datetime.now()
     base = {"client_id": client_id, "client_name": client_name, "time": now.strftime("%d.%m.%Y %H:%M")}
-    try:
-        plan = plan_payment(unpaid, amount, start_id)
-    except ValueError as e:
-        st.error(str(e))
+    amount = float(amount or 0)
+    if amount <= 0:
+        st.error("Введите сумму больше 0")
         return
-    done = []
+
+    if unpaid:
+        try:
+            plan = plan_payment(unpaid, amount, start_id)
+        except ValueError as e:
+            st.error(str(e))
+            return
+        done = []
+        try:
+            for ch in plan["changes"]:
+                supabase.table("credit_payments").update(ch["new"]).eq("id", ch["id"]).execute()
+                done.append(ch)
+            supabase.table("cash_operations").insert({
+                "date": now.strftime("%d.%m.%Y %H:%M"),
+                "amount": plan["applied"],
+                "comment": f"Погашение рассрочки от {client_name}",
+            }).execute()
+        except Exception as e:
+            rollback_failed = []
+            for ch in reversed(done):
+                try:
+                    supabase.table("credit_payments").update(ch["old"]).eq("id", ch["id"]).execute()
+                except Exception:
+                    rollback_failed.append(ch["id"])
+            msg = f"{e}."
+            if rollback_failed:
+                msg += f" ВНИМАНИЕ: не удалось вернуть платежи {rollback_failed}."
+            else:
+                msg += " Ничего не записано, попробуйте ещё раз."
+            st.session_state[RECEIPT_KEY] = {**base, "ok": False, "error": msg}
+            st.rerun()
+        st.session_state[RECEIPT_KEY] = {**base, "ok": True, "applied": plan["applied"], "extra": plan["extra"]}
+        st.rerun()
+        return
+
+    if not sale:
+        st.error("Не выбран договор.")
+        return
+    room = float(debt_left) if debt_left is not None else 0.0
+    if room <= 0.5:
+        st.error("По договору долга нет.")
+        return
+    take = min(amount, room)
     try:
-        for ch in plan["changes"]:
-            supabase.table("credit_payments").update(ch["new"]).eq("id", ch["id"]).execute()
-            done.append(ch)
+        supabase.table("credit_payments").insert({
+            "sale_id": sale.get("id"),
+            "client_id": sale.get("client_id") or client_id,
+            "due_date": now.strftime("%Y-%m-%d"),
+            "amount_expected": take,
+            "amount_paid": take,
+            "status": "Оплачен",
+        }).execute()
         supabase.table("cash_operations").insert({
             "date": now.strftime("%d.%m.%Y %H:%M"),
-            "amount": plan["applied"],
-            "comment": f"Погашение рассрочки от {client_name}",
+            "amount": take,
+            "comment": f"Погашение рассрочки (аванс) от {client_name}",
         }).execute()
     except Exception as e:
-        rollback_failed = []
-        for ch in reversed(done):
-            try:
-                supabase.table("credit_payments").update(ch["old"]).eq("id", ch["id"]).execute()
-            except Exception:
-                rollback_failed.append(ch["id"])
-        msg = f"{e}."
-        if rollback_failed:
-            msg += f" ВНИМАНИЕ: не удалось вернуть платежи {rollback_failed} — проверьте график в «🛠️ Правка рассрочек»."
-        else:
-            msg += " Ничего не записано, попробуйте ещё раз."
-        st.session_state[RECEIPT_KEY] = {**base, "ok": False, "error": msg}
+        st.session_state[RECEIPT_KEY] = {**base, "ok": False, "error": str(e)}
         st.rerun()
-    st.session_state[RECEIPT_KEY] = {**base, "ok": True, "applied": plan["applied"], "extra": plan["extra"]}
+    extra = max(amount - take, 0.0)
+    st.session_state[RECEIPT_KEY] = {**base, "ok": True, "applied": take, "extra": extra}
     st.rerun()
 
 
@@ -391,7 +431,6 @@ def shift_remaining(unpaid, pay_day):
 
 
 def save_single_payment(sale, sale_pays, row_id, new_due, new_amount):
-    """Правка одного неоплаченного платежа: проверка админа и журнал — через installment_admin."""
     from installment_logic import plan_single_row_edit
     from installment_admin import NotAdmin, apply_schedule_plan
     try:
@@ -452,7 +491,6 @@ def show_base_tab(clients):
 
 def show_extra_tab(user_role, clients, clients_map, sales, payments):
     st.subheader("Аналитика и договор")
-    st.caption("Сводные цифры по рассрочкам и выгрузка.")
     total_credit = sum(float(s.get("credit_balance", 0) or 0) for s in sales)
     total_paid = sum(float(p.get("amount_paid", 0) or 0) for p in payments)
     st.metric("Сумма всех рассрочек", f"{int(total_credit):,}".replace(",", " "))
