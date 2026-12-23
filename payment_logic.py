@@ -1,5 +1,5 @@
 # Магазин «Сулайман-Тоо» — Логика приёма оплаты по рассрочке (без Streamlit и без базы)
-# Версия: 1.0
+# Версия: 1.1
 
 
 def _num(v):
@@ -12,13 +12,16 @@ def _num(v):
 def plan_payment(unpaid, amount, start_id):
     """
     Раскладывает оплату по неоплаченным строкам начиная со start_id (как раньше: излишек
-    уходит на следующие месяцы). Возвращает {"changes", "applied", "extra"}.
+    уходит на следующие месяцы). Можно платить вперёд — будущие месяцы тоже в unpaid.
+    Возвращает {"changes", "applied", "extra"}.
     """
     amount = _num(amount)
     if amount <= 0:
         raise ValueError("Введите сумму больше 0")
     ordered = list(unpaid)
-    start = next((i for i, p in enumerate(ordered) if p.get("id") == start_id), 0)
+    # id в БД бывает int или str — сравниваем как строки
+    sid = str(start_id) if start_id is not None else None
+    start = next((i for i, p in enumerate(ordered) if str(p.get("id")) == sid), 0)
     left = amount
     applied = 0.0
     changes = []
