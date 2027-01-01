@@ -6,3 +6,4 @@ extra-streamlit-components
 python-docx
 num2words
 pillow
+pytesseract
