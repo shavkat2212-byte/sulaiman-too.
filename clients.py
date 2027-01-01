@@ -1,5 +1,5 @@
 # Магазин «Сулайман-Тоо» — Клиенты и рассрочки
-# Версия: 1.19 (простой приём оплаты: график сразу, любой месяц, платежи грузим по договору)
+# Версия: 1.20 (приём оплаты + полная база клиентов: добавить/изменить/удалить)
 
 import streamlit as st
 import pandas as pd
@@ -387,14 +387,119 @@ def rebuild_schedule(sale, sale_pays, months):
 
 
 def show_base_tab(clients):
-    st.subheader("База клиентов")
-    if not clients:
-        st.info("Клиентов пока нет.")
-        return
-    st.dataframe(pd.DataFrame([{
-        "ФИО": c.get("fio"), "Телефон": c.get("phone"), "Адрес": c.get("address"),
-        "ПИН": c.get("pin"), "Комментарий": c.get("comment") or "",
-    } for c in clients]), width="stretch", hide_index=True)
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("Новый клиент")
+        with st.form("client_reg", clear_on_submit=True):
+            fio = st.text_input("ФИО").strip()
+            phone = st.text_input("Телефон").strip()
+            address = st.text_input("Адрес").strip()
+            passport = st.text_area("Паспорт").strip()
+            from obligation import doc_fields_input, client_comment_available
+            extra = doc_fields_input(prefix="reg")
+            if client_comment_available():
+                extra["comment"] = st.text_area("Комментарий").strip() or None
+            if st.form_submit_button("Зарегистрировать"):
+                if fio:
+                    supabase.table("clients").insert({
+                        "fio": fio,
+                        "phone": phone or None,
+                        "address": address or None,
+                        "passport": passport or None,
+                        **extra,
+                    }).execute()
+                    st.success("Клиент добавлен")
+                    st.rerun()
+                else:
+                    st.error("Укажите ФИО")
+    with col2:
+        st.subheader("Изменить / удалить клиента")
+        if clients:
+            from client_logic import client_label
+            opts = {c["id"]: c for c in clients}
+            pick = st.selectbox(
+                "Клиент",
+                list(opts.keys()),
+                index=None,
+                format_func=lambda i: client_label(opts[i]),
+                placeholder="Начните вводить ФИО...",
+                key="client_edit_pick",
+            )
+            if pick is None:
+                st.info("Выберите клиента для изменения.")
+            else:
+                person = opts[pick]
+                with st.form("client_edit_form"):
+                    new_fio = st.text_input("ФИО", value=str(person.get("fio") or ""))
+                    new_phone = st.text_input("Телефон", value=str(person.get("phone") or ""))
+                    new_address = st.text_input("Адрес", value=str(person.get("address") or ""))
+                    new_passport = st.text_area("Паспорт", value=str(person.get("passport") or ""))
+                    from obligation import doc_fields_input, client_comment_available
+                    extra = doc_fields_input(person, prefix=f"edit_{person.get('id')}")
+                    if client_comment_available():
+                        extra["comment"] = st.text_area(
+                            "Комментарий", value=str(person.get("comment") or "")
+                        ).strip() or None
+                    save = st.form_submit_button("💾 Сохранить")
+                    if save:
+                        supabase.table("clients").update({
+                            "fio": new_fio.strip(),
+                            "phone": new_phone.strip() or None,
+                            "address": new_address.strip() or None,
+                            "passport": new_passport.strip() or None,
+                            **extra,
+                        }).eq("id", person["id"]).execute()
+                        st.success("Сохранено")
+                        st.rerun()
+                st.markdown("---")
+                confirm = st.checkbox(
+                    f"Точно удалить «{person.get('fio') or 'клиента'}»?",
+                    key=f"del_confirm_{person['id']}",
+                )
+                if st.button("🗑️ Удалить клиента", type="secondary", disabled=not confirm, key=f"del_btn_{person['id']}"):
+                    try:
+                        sales = (
+                            supabase.table("sales")
+                            .select("id, credit_balance, payment")
+                            .eq("client_id", person["id"])
+                            .eq("payment", "Рассрочка")
+                            .execute()
+                            .data
+                            or []
+                        )
+                        active = []
+                        for s in sales:
+                            pays = (
+                                supabase.table("credit_payments")
+                                .select("amount_paid")
+                                .eq("sale_id", s["id"])
+                                .execute()
+                                .data
+                                or []
+                            )
+                            paid = sum(float(p.get("amount_paid", 0) or 0) for p in pays)
+                            debt = float(s.get("credit_balance", 0) or 0) - paid
+                            if debt > 0.5:
+                                active.append(s["id"])
+                        if active:
+                            st.error(
+                                "Нельзя удалить: есть незакрытая рассрочка. "
+                                "Сначала закройте долг или перенесите договор."
+                            )
+                        else:
+                            supabase.table("clients").delete().eq("id", person["id"]).execute()
+                            st.success("Клиент удалён")
+                            st.rerun()
+                    except Exception as e:
+                        st.error(f"Не удалось удалить: {e}")
+        else:
+            st.info("Клиентов пока нет.")
+
+    if clients:
+        st.markdown("---")
+        st.caption(f"Всего клиентов: {len(clients)}")
+        df = pd.DataFrame(clients).drop(columns=["created_at"], errors="ignore")
+        st.dataframe(df, width="stretch", hide_index=True)
 
 
 def show_extra_tab(clients_map, sales, payments):
@@ -404,3 +509,73 @@ def show_extra_tab(clients_map, sales, payments):
     st.metric("Сумма всех рассрочек", f"{int(total_credit):,}".replace(",", " "))
     st.metric("Уже оплачено", f"{int(total_paid):,}".replace(",", " "))
     st.metric("Остаток", f"{int(total_credit - total_paid):,}".replace(",", " "))
+
+    rows = []
+    for s in sales:
+        sale_pays = [p for p in payments if ids_match(p.get("sale_id"), s.get("id"))]
+        paid = sum(float(p.get("amount_paid", 0) or 0) for p in sale_pays)
+        balance = float(s.get("credit_balance", 0) or 0)
+        debt = balance - paid
+        if debt <= 0.5:
+            continue
+        fio = clients_map.get(s.get("client_id"), {}).get("fio", "—")
+        rows.append({
+            "Клиент": fio,
+            "Договор": str(s.get("name", ""))[:40],
+            "Себест.": int(s.get("total_cost", 0) or 0),
+            "Продажа": int(s.get("total_sale", 0) or 0),
+            "Взнос": int(s.get("down_payment", 0) or 0),
+            "Долг + наценка": int(balance),
+            "Остаток": int(debt),
+        })
+    if rows:
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    else:
+        st.info("Активных рассрочек нет.")
+
+    st.markdown("---")
+    st.subheader("Скачать договор")
+    if not sales:
+        return
+    sale_opts = {
+        f"{clients_map.get(s.get('client_id'), {}).get('fio', '')} | {str(s.get('name', ''))[:40]}": s
+        for s in sales
+    }
+    label = st.selectbox("Договор", list(sale_opts.keys()), key="contract_pick")
+    sale = sale_opts[label]
+    client = clients_map.get(sale.get("client_id"), {})
+    sale_pays = [p for p in payments if ids_match(p.get("sale_id"), sale.get("id"))]
+    months = len(sale_pays) or 6
+    if st.button("Сформировать Word"):
+        try:
+            from contract_generator import fill_contract, generate_payment_schedule
+            if not os.path.exists("contract_template.docx"):
+                st.error("Нет файла contract_template.docx")
+                return
+            down = float(sale.get("down_payment", 0) or 0)
+            credit = float(sale.get("credit_balance", 0) or 0)
+            total = down + credit if credit > 0 else float(sale.get("total_sale", 0) or 0)
+            schedule = generate_payment_schedule(total, down, months)
+            doc = fill_contract(
+                template_path="contract_template.docx",
+                contract_number=str(sale.get("id", "б/н")),
+                contract_date=datetime.now().strftime("%d.%m.%Y"),
+                client_name=client.get("fio", ""),
+                client_address=client.get("address") or "—",
+                client_passport=client.get("passport") or "—",
+                total_amount=total,
+                months=months,
+                product_name=sale.get("name", "Товар"),
+                product_qty=int(sale.get("qty", 1) or 1),
+                product_price=total,
+                down_payment=down,
+                schedule=schedule,
+            )
+            st.download_button(
+                "Скачать договор",
+                data=doc,
+                file_name=f"Dogovor_{client.get('fio', 'client')}.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        except Exception as e:
+            st.error(f"Ошибка договора: {e}")
