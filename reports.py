@@ -1,5 +1,5 @@
 # Магазин «Сулайман-Тоо» — Модуль: Отчеты
-# Версия: 2.7 (даты day/date, загрузка без лимита 1000)
+# Версия: 2.8 (сортировка по day YYYY-MM-DD, все продажи, отчёт по дням)
 
 import streamlit as st
 import pandas as pd
@@ -43,6 +43,7 @@ def _money(v):
 
 
 def _load_all(table, order_col=None, desc=True):
+    """Все строки таблицы (обход лимита ~1000). order_col лучше day (YYYY-MM-DD)."""
     rows, start, page = [], 0, 1000
     while True:
         q = supabase.table(table).select("*")
@@ -105,7 +106,9 @@ def show_reports_page():
         tab_sales = st.container()
 
     try:
-        sales_data = _load_all("sales", "date", True)
+        # Важно: сортировать по day (YYYY-MM-DD), НЕ по date (ДД.ММ.ГГГГ) —
+        # иначе январь 2027 уходит в конец и отрезается лимитом.
+        sales_data = _load_all("sales", "day", True)
         products_data = _load_all("products")
         ops_data = _load_all("cash_operations")
         clients_data = supabase.table("clients").select("*").execute().data or []
@@ -122,8 +125,8 @@ def show_reports_page():
 
     if user_role == "Администратор":
         with tab_full:
-            st.subheader("📦 Полный отчет")
-            stock_qty = stock_cost = stock_retail = 0
+            st.subheader("📦 Полный отчет на текущий момент")
+            stock_qty = stock_cost = stock_retail = 0.0
             for p in products_data:
                 qty = int(p.get("qty", 0) or 0)
                 if qty <= 0:
@@ -134,14 +137,18 @@ def show_reports_page():
             cash_sales = sum(float(s.get("total_sale", 0) or 0) for s in sales_data if s.get("payment") == "Наличные")
             cash_ops = sum(float(op.get("amount", 0) or 0) for op in ops_data)
             cash_now = cash_sales + cash_ops
-            credit_balance_sum = sum(float(s.get("credit_balance", 0) or 0) for s in sales_data if s.get("payment") == "Рассрочка")
+            credit_balance_sum = sum(
+                float(s.get("credit_balance", 0) or 0)
+                for s in sales_data if s.get("payment") == "Рассрочка"
+            )
             paid_sum = sum(float(p.get("amount_paid", 0) or 0) for p in payments_data)
             client_debt = credit_balance_sum - paid_sum
             m1, m2, m3 = st.columns(3)
-            m1.metric("📦 Склад (закупка)", f"{stock_cost:,.0f} сом")
-            m2.metric("💵 Касса", f"{cash_now:,.0f} сом")
-            m3.metric("📝 Долг клиентов", f"{client_debt:,.0f} сом")
-            st.caption(f"На складе: **{stock_qty:,} шт.** | Розница склада: **{stock_retail:,.0f} сом**")
+            m1.metric("📦 Товары на складе (закупка)", f"{stock_cost:,.0f} сом")
+            m2.metric("💵 Наличные в кассе", f"{cash_now:,.0f} сом")
+            m3.metric("📝 Задолженность клиентов", f"{client_debt:,.0f} сом")
+            st.caption(f"На складе: **{int(stock_qty):,} шт.** | Розница: **{stock_retail:,.0f} сом**")
+
             st.markdown("---")
             st.subheader("📅 Отчет за выбранный период")
             today = datetime.now().date()
@@ -172,9 +179,9 @@ def show_reports_page():
                 elif cat == "Нужды магазина":
                     needs_pay += abs(amount)
             p1, p2, p3 = st.columns(3)
-            p1.metric("📥 Принято товаров", f"{received_cost:,.0f} сом")
-            p2.metric("🚚 Контрагентам", f"{supplier_pay:,.0f} сом")
-            p3.metric("🏪 Нужды", f"{needs_pay:,.0f} сом")
+            p1.metric("📥 Принято товаров за период", f"{received_cost:,.0f} сом")
+            p2.metric("🚚 Оплаты контрагентам", f"{supplier_pay:,.0f} сом")
+            p3.metric("🏪 Расходы на нужды", f"{needs_pay:,.0f} сом")
             st.caption(f"Принято: **{received_qty:,} шт.** за {p_start.strftime('%d.%m.%Y')} — {p_end.strftime('%d.%m.%Y')}")
 
         with tab_credit:
@@ -204,21 +211,25 @@ def show_reports_page():
                     df_cred = df_cred[df_cred["Остаток долга"] > 0]
                 st.dataframe(df_cred, width="stretch", hide_index=True)
 
-    sales_container = tab_sales if user_role == "Администратор" else tab_sales
-    with sales_container:
+    with (tab_sales if user_role == "Администратор" else tab_sales):
         if not sales_data:
             st.write("Продаж еще не было.")
             return
+
         df = pd.DataFrame(sales_data)
         if "day" not in df.columns:
             df["day"] = None
         if "date" not in df.columns:
             df["date"] = None
-        df["day_obj"] = df.apply(lambda r: parse_day(r.get("day")) or parse_day(r.get("date")), axis=1)
+        df["day_obj"] = df.apply(
+            lambda r: parse_day(r.get("day")) or parse_day(r.get("date")), axis=1
+        )
+
         today = datetime.now().date()
         valid = df["day_obj"].dropna()
         d0 = valid.min() if len(valid) else today.replace(day=1)
         d1 = valid.max() if len(valid) else today
+
         if user_role == "Администратор":
             st.subheader("🔍 Выберите период")
             date_range = st.date_input("Диапазон дат", value=(d0, d1), key="main_period")
@@ -231,23 +242,77 @@ def show_reports_page():
             filtered_df = df[df["day_obj"] == today].copy()
             st.info(f"📅 Продажи за сегодня: **{today.strftime('%d.%m.%Y')}**")
             start_date = end_date = today
+
         if filtered_df.empty:
             st.info("За выбранный период продаж нет.")
-            st.caption(f"Загружено продаж: {len(df)}, с датой: {int(df['day_obj'].notna().sum())}.")
+            st.caption(f"Загружено продаж: **{len(df)}**, с распознанной датой: **{int(df['day_obj'].notna().sum())}**.")
+            if len(valid):
+                st.caption(f"Диапазон дат в базе: **{d0.strftime('%d.%m.%Y')} — {d1.strftime('%d.%m.%Y')}**")
             cols = [c for c in ("date", "day", "name", "payment", "total_sale") if c in df.columns]
-            with st.expander("Последние записи (проверка дат)"):
-                st.dataframe(df[cols].head(10).astype(str), width="stretch", hide_index=True)
+            with st.expander("Последние 15 записей (проверка)"):
+                st.dataframe(df[cols].head(15).astype(str), width="stretch", hide_index=True)
             return
+
         cash = filtered_df[filtered_df["payment"] == "Наличные"] if "payment" in filtered_df.columns else filtered_df.iloc[0:0]
         credit = filtered_df[filtered_df["payment"] == "Рассрочка"] if "payment" in filtered_df.columns else filtered_df.iloc[0:0]
-        cash_turn = float(cash["total_sale"].sum()) if not cash.empty and "total_sale" in cash.columns else 0
-        credit_turn = float(credit["total_sale"].sum()) if not credit.empty and "total_sale" in credit.columns else 0
+        cash_turn = float(cash["total_sale"].sum()) if not cash.empty and "total_sale" in cash.columns else 0.0
+        credit_turn = float(credit["total_sale"].sum()) if not credit.empty and "total_sale" in credit.columns else 0.0
+        cash_profit = float((cash["total_sale"] - cash["total_cost"]).sum()) if not cash.empty and "total_cost" in cash.columns else 0.0
+
         k1, k2, k3 = st.columns(3)
         k1.metric("💵 Наличные", f"{int(cash_turn):,} сом".replace(",", " "))
         k2.metric("📝 Рассрочки", f"{int(credit_turn):,} сом".replace(",", " "))
         k3.metric("🛍️ Всего", f"{int(cash_turn + credit_turn):,} сом".replace(",", " "))
+        st.caption(f"Прибыль по наличным за период: **{int(cash_profit):,} сом**".replace(",", " "))
+
         show_cols = [c for c in ("date", "day", "name", "payment", "total_sale", "total_cost", "qty") if c in filtered_df.columns]
         st.dataframe(filtered_df[show_cols], width="stretch", hide_index=True)
+
+        # Полный отчёт по дням (как раньше)
+        if user_role == "Администратор":
+            st.markdown("---")
+            st.subheader("📋 Полный отчет по дням")
+            daily_data = []
+            current = start_date
+            while current <= end_date:
+                day_sales = filtered_df[filtered_df["day_obj"] == current]
+                day_cash = day_sales[day_sales["payment"] == "Наличные"] if not day_sales.empty else day_sales
+                day_credit = day_sales[day_sales["payment"] == "Рассрочка"] if not day_sales.empty else day_sales
+                cash_sale = float(day_cash["total_sale"].sum()) if not day_cash.empty else 0.0
+                credit_sale = float(day_credit["total_sale"].sum()) if not day_credit.empty else 0.0
+                cash_p = float((day_cash["total_sale"] - day_cash["total_cost"]).sum()) if not day_cash.empty and "total_cost" in day_cash.columns else 0.0
+                credit_p = 0.0
+                if not day_credit.empty:
+                    for _, r in day_credit.iterrows():
+                        cost = float(r.get("total_cost", 0) or 0)
+                        down = float(r.get("down_payment", 0) or 0)
+                        bal = float(r.get("credit_balance", 0) or 0)
+                        credit_p += (down + bal) - cost
+                day_products = [p for p in products_data if parse_day(p.get("date")) == current]
+                qty_rec = sum(int(p.get("qty", 0) or 0) for p in day_products)
+                cost_rec = sum(float(p.get("qty", 0) or 0) * float(p.get("cost", 0) or 0) for p in day_products)
+                if cash_sale or credit_sale or qty_rec:
+                    daily_data.append({
+                        "Дата": current.strftime("%Y-%m-%d"),
+                        "Продажи наличкой": cash_sale,
+                        "Продажи в рассрочку": credit_sale,
+                        "Прибыль наличные": cash_p,
+                        "Прибыль рассрочка": credit_p,
+                        "Товаров принято (шт)": qty_rec,
+                        "Сумма принятых товаров": cost_rec,
+                        "Общая прибыль": cash_p + credit_p,
+                    })
+                current += timedelta(days=1)
+            if daily_data:
+                report_df = pd.DataFrame(daily_data)
+                display = report_df.copy()
+                for col in display.columns[1:]:
+                    display[col] = display[col].map("{:,.0f}".format)
+                st.dataframe(display, width="stretch", hide_index=True)
+                net = sum(r["Общая прибыль"] for r in daily_data)
+                st.metric("💰 Чистый доход (по выбранным дням)", f"{net:,.0f} сом")
+            else:
+                st.info("За период нет данных по дням.")
 
 
 def show_supplier_page():
