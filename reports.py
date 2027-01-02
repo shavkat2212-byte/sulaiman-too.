@@ -1,5 +1,5 @@
 # Магазин «Сулайман-Тоо» — Модуль: Отчеты
-# Версия: 2.8 (сортировка по day YYYY-MM-DD, все продажи, отчёт по дням)
+# Версия: 2.9 (прямой запрос продаж за сегодня по day)
 
 import streamlit as st
 import pandas as pd
@@ -106,9 +106,10 @@ def show_reports_page():
         tab_sales = st.container()
 
     try:
-        # Важно: сортировать по day (YYYY-MM-DD), НЕ по date (ДД.ММ.ГГГГ) —
-        # иначе январь 2027 уходит в конец и отрезается лимитом.
-        sales_data = _load_all("sales", "day", True)
+        try:
+            sales_data = _load_all("sales", "day", True)
+        except Exception:
+            sales_data = _load_all("sales", None, True)
         products_data = _load_all("products")
         ops_data = _load_all("cash_operations")
         clients_data = supabase.table("clients").select("*").execute().data or []
@@ -239,18 +240,48 @@ def show_reports_page():
             else:
                 filtered_df = pd.DataFrame()
         else:
-            filtered_df = df[df["day_obj"] == today].copy()
             st.info(f"📅 Продажи за сегодня: **{today.strftime('%d.%m.%Y')}**")
             start_date = end_date = today
+            today_str = today.strftime("%Y-%m-%d")
+            try:
+                direct = (
+                    supabase.table("sales")
+                    .select("*")
+                    .eq("day", today_str)
+                    .execute()
+                    .data
+                    or []
+                )
+            except Exception:
+                direct = []
+            if not direct:
+                direct = [
+                    s for s in sales_data
+                    if (parse_day(s.get("day")) or parse_day(s.get("date"))) == today
+                ]
+            if direct:
+                filtered_df = pd.DataFrame(direct)
+                if "day" not in filtered_df.columns:
+                    filtered_df["day"] = None
+                if "date" not in filtered_df.columns:
+                    filtered_df["date"] = None
+                filtered_df["day_obj"] = filtered_df.apply(
+                    lambda r: parse_day(r.get("day")) or parse_day(r.get("date")), axis=1
+                )
+            else:
+                filtered_df = df[df["day_obj"] == today].copy()
 
         if filtered_df.empty:
-            st.info("За выбранный период продаж нет.")
-            st.caption(f"Загружено продаж: **{len(df)}**, с распознанной датой: **{int(df['day_obj'].notna().sum())}**.")
+            st.warning("За выбранный период продаж нет.")
+            st.caption(f"Загружено продаж всего: **{len(df)}**, с датой: **{int(df['day_obj'].notna().sum())}**.")
             if len(valid):
-                st.caption(f"Диапазон дат в базе: **{d0.strftime('%d.%m.%Y')} — {d1.strftime('%d.%m.%Y')}**")
+                st.caption(f"Даты в базе: **{d0.strftime('%d.%m.%Y')} — {d1.strftime('%d.%m.%Y')}** (сегодня {today.strftime('%d.%m.%Y')})")
             cols = [c for c in ("date", "day", "name", "payment", "total_sale") if c in df.columns]
-            with st.expander("Последние 15 записей (проверка)"):
-                st.dataframe(df[cols].head(15).astype(str), width="stretch", hide_index=True)
+            recent = df.copy()
+            if "day_obj" in recent.columns and recent["day_obj"].notna().any():
+                recent = recent.sort_values("day_obj", ascending=False)
+            st.subheader("Последние продажи в базе (для проверки)")
+            st.dataframe(recent[cols].head(20).astype(str), width="stretch", hide_index=True)
             return
 
         cash = filtered_df[filtered_df["payment"] == "Наличные"] if "payment" in filtered_df.columns else filtered_df.iloc[0:0]
@@ -268,7 +299,6 @@ def show_reports_page():
         show_cols = [c for c in ("date", "day", "name", "payment", "total_sale", "total_cost", "qty") if c in filtered_df.columns]
         st.dataframe(filtered_df[show_cols], width="stretch", hide_index=True)
 
-        # Полный отчёт по дням (как раньше)
         if user_role == "Администратор":
             st.markdown("---")
             st.subheader("📋 Полный отчет по дням")
