@@ -1,5 +1,5 @@
 # Магазин «Сулайман-Тоо» — Модуль: Отчеты
-# Версия: 2.9 (прямой запрос продаж за сегодня по day)
+# Версия: 2.10 (баннер версии + прямой запрос за сегодня)
 
 import streamlit as st
 import pandas as pd
@@ -94,6 +94,7 @@ def show_period_summary(sales_data, ops_data, products_data, payments_data, clie
 
 
 def show_reports_page():
+    st.caption("Отчёты · версия **2.10** · если этой строки нет — приложение ещё не обновилось, перезапустите на Streamlit Cloud")
     user_role = st.session_state.get("user", {}).get("role", "Кассир")
     if user_role == "Администратор":
         st.header("📊 Аналитика и отчеты (Панель Администратора)")
@@ -119,6 +120,7 @@ def show_reports_page():
         return
 
     clients_map = {c["id"]: c for c in clients_data}
+    st.caption(f"Загружено из базы: продаж **{len(sales_data)}**, товаров **{len(products_data)}**, операций кассы **{len(ops_data)}**")
 
     if user_role == "Администратор":
         with tab_period:
