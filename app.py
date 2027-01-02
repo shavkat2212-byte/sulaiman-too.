@@ -1,5 +1,5 @@
 # Магазин «Сулайман-Тоо» — Главный модуль: Авторизация и Маршрутизация
-# Версия программы: 1.20.1 (кассир: скрыты Склад, Касса, Долг с поставщиком)
+# Версия программы: 1.20.2 (отчёты 2.10 — форс-деплой)
 
 import streamlit as st
 from utils import (
@@ -39,8 +39,10 @@ except Exception:
     show_cash_page = lambda: st.title("💵 Касса (Модуль в разработке)")
 try:
     from reports import show_reports_page
-except Exception:
-    show_reports_page = lambda: st.title("📊 Отчеты")
+except Exception as _rep_err:
+    def show_reports_page():
+        st.title("📊 Отчеты")
+        st.error(f"Модуль отчётов не загрузился: {_rep_err}")
 
 st.set_page_config(page_title="Магазин «Сулайман-Тоо»", page_icon="🛍️", layout="wide")
 
@@ -81,7 +83,7 @@ if user_role == SUPPLIER_ROLE:
     # Поставщик видит только свой блок долга — ни кассы, ни склада, ни клиентов
     if st.sidebar.button("🚪 Выйти", width="stretch"):
         _logout()
-    st.sidebar.caption("Магазин «Сулайман-Тоо» v1.20.1")
+    st.sidebar.caption("Магазин «Сулайман-Тоо» v1.20.2")
     show_supplier_debt_page()
     st.stop()
 
@@ -154,7 +156,7 @@ if st.sidebar.button("🔄 Обновить данные", width="stretch"):
     st.rerun()
 
 st.sidebar.markdown("---")
-st.sidebar.caption("Магазин «Сулайман-Тоо» v1.20.1")
+st.sidebar.caption("Магазин «Сулайман-Тоо» v1.20.2")
 
 if choice == "📦 Склад":
     show_stock_page()
