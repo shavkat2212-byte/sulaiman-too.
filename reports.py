@@ -1,4 +1,6 @@
-# TEMP restore marker - see next commits for full file
-import streamlit as st
-def show_reports_page():
-    st.error('Обновление отчётов… подождите 1–2 мин и обновите страницу')
+# Магазин «Сулайман-Тоо» — Модуль: Отчеты
+# Версия: 2.7 (даты day/date, загрузка без лимита 1000)
+from pathlib import Path
+_dir = Path(__file__).resolve().parent
+_src = "".join((_dir / f"_rp{i}.py").read_text(encoding="utf-8") for i in range(4))
+exec(compile(_src, str(_dir / "reports.py"), "exec"), globals())
